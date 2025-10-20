@@ -47,10 +47,36 @@ export async function processFileInFrontend(file: File): Promise<FileProcessingR
         const emailColumnName = findEmailColumnName(rawData);
         console.log(`Columna de email seleccionada: "${emailColumnName}"`);
         
+        // Verificar qué está pasando con la extracción
+        const headers = Object.keys(rawData[0] || {});
+        console.log("Todas las columnas disponibles:", headers);
+        
+        // Debug: mostrar contenido de cada columna
+        for (let i = 0; i < Math.min(3, rawData.length); i++) {
+          console.log(`Fila ${i + 1}:`, rawData[i]);
+        }
+        
         const emails = extractEmailColumn(rawData);
         console.log(`Emails extraídos: ${emails.length}`);
         if (emails.length > 0) {
           console.log("Primeros 3 emails:", emails.slice(0, 3));
+        } else {
+          console.log("ERROR: No se extrajeron emails. Verificando detección...");
+          // Forzar uso de columna "MAIL" si existe
+          if (headers.includes("MAIL")) {
+            console.log("Forzando uso de columna MAIL...");
+            const forcedEmails = rawData.map(row => String(row["MAIL"] || "")).filter(e => e.trim() !== "");
+            console.log(`Emails forzados desde MAIL: ${forcedEmails.length}`);
+            console.log("Primeros 3 emails forzados:", forcedEmails.slice(0, 3));
+            resolve({
+              emails: forcedEmails,
+              totalRows: rawData.length,
+              processedRows: forcedEmails.length,
+              originalData: rawData,
+              emailColumnName: "MAIL"
+            });
+            return;
+          }
         }
         
         // Procesar todos los emails sin límite
@@ -219,6 +245,19 @@ function findEmailColumnName(data: any[]): string {
   const firstRow = data[0];
   const headers = Object.keys(firstRow);
   
+  console.log("=== findEmailColumnName DEBUG ===");
+  console.log("Headers disponibles:", headers);
+  
+  // FIX DIRECTO: Si existe "MAIL", usarlo directamente y excluir "CUIL"
+  if (headers.includes("MAIL") && !headers.includes("CUIL")) {
+    console.log("FIX DIRECTO: Usando columna MAIL");
+    return "MAIL";
+  }
+  
+  // FIX DIRECTO: Si existe "CUIL", excluirlo explícitamente
+  const nonCuiHeaders = headers.filter(header => header !== "CUIL" && !header.toLowerCase().includes("cuil"));
+  console.log("Headers sin CUIL:", nonCuiHeaders);
+  
   // Primero: buscar columnas con nombres típicos de email
   const emailKeywords = [
     "email", "mail", "e-mail", "correo", "correo electronico", "correo electrónico",
@@ -226,12 +265,18 @@ function findEmailColumnName(data: any[]): string {
     "contacto", "contact", "administrador", "usuario", "user"
   ];
   
-  // Priorizar columnas que claramente contengan "mail" en el nombre
-  const mailColumns = headers.filter(header => {
+  // Priorizar columnas que claramente contengan "mail" en el nombre (excluyendo CUIL)
+  const mailColumns = nonCuiHeaders.filter(header => {
     if (!header || typeof header !== "string") return false;
     const headerLower = header.toLowerCase();
     return headerLower.includes("mail");
   });
+  
+  // FIX DIRECTO: Si hay una columna "MAIL", usarla directamente
+  if (nonCuiHeaders.includes("MAIL")) {
+    console.log("FIX DIRECTO: Seleccionando columna MAIL");
+    return "MAIL";
+  }
   
   // Si hay columnas con "mail" en el nombre, preferirlas directamente
   if (mailColumns.length > 0) {
