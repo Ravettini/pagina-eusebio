@@ -106,6 +106,7 @@ function looksLikeDocumentColumn(columnName: string, data: any[]): boolean {
   // Verificar nombre de columna
   const documentKeywords = ["cuil", "dni", "cuit", "cedula", "cedula de identidad", "documento", "id", "legajo"];
   if (documentKeywords.some(keyword => columnLower.includes(keyword))) {
+    console.log(`Columna "${columnName}" detectada como documento por nombre (keyword: ${columnLower})`);
     return true;
   }
   
@@ -216,14 +217,32 @@ function findEmailColumnName(data: any[]): string {
     "contacto", "contact", "administrador", "usuario", "user"
   ];
   
-  for (const header of headers) {
+  // Priorizar columnas que claramente contengan "mail" en el nombre
+  const mailColumns = headers.filter(header => {
+    if (!header || typeof header !== "string") return false;
+    const headerLower = header.toLowerCase();
+    return headerLower.includes("mail");
+  });
+  
+  // Si hay columnas con "mail" en el nombre, analizar solo esas primero
+  const columnsToCheck = mailColumns.length > 0 ? mailColumns : headers;
+  
+  for (const header of columnsToCheck) {
     if (header && typeof header === "string") {
       const headerLower = header.toLowerCase();
       if (emailKeywords.some(keyword => headerLower.includes(keyword))) {
-        // Verificar que realmente contenga emails
-        const emailProbability = analyzeColumnForEmails(data, header);
-        if (emailProbability > 0.3) { // Si más del 30% son emails válidos
-          return header;
+        // Si es una columna con nombre de email, darle prioridad muy alta
+        // Solo verificar que no sea una columna de documentos obvia
+        if (!looksLikeDocumentColumn(header, data)) {
+          // Verificar que realmente contenga emails
+          const emailProbability = analyzeColumnForEmails(data, header);
+          console.log(`Columna "${header}": probabilidad de emails = ${(emailProbability * 100).toFixed(1)}%`);
+          
+          // Para columnas con nombre "mail", ser más permisivo
+          const threshold = headerLower.includes("mail") ? 0.1 : 0.3;
+          if (emailProbability > threshold) {
+            return header;
+          }
         }
       }
     }
@@ -233,9 +252,13 @@ function findEmailColumnName(data: any[]): string {
   let bestColumn = "";
   let bestScore = 0;
   
+  console.log("Analizando todas las columnas:");
   for (const header of headers) {
+    const isDocumentColumn = looksLikeDocumentColumn(header, data);
     const emailProbability = analyzeColumnForEmails(data, header);
-    if (emailProbability > bestScore) {
+    console.log(`  - Columna "${header}": documentos=${isDocumentColumn}, emails=${(emailProbability * 100).toFixed(1)}%`);
+    
+    if (!isDocumentColumn && emailProbability > bestScore) {
       bestScore = emailProbability;
       bestColumn = header;
     }
