@@ -100,7 +100,7 @@ function looksLikeEmail(text: string): boolean {
 }
 
 // Función para verificar si una columna parece contener CUILs, DNIs, etc.
-function looksLikeDocumentColumn(columnName: string, sampleData: any[]): boolean {
+function looksLikeDocumentColumn(columnName: string, data: any[]): boolean {
   const columnLower = columnName.toLowerCase();
   
   // Verificar nombre de columna
@@ -110,20 +110,64 @@ function looksLikeDocumentColumn(columnName: string, sampleData: any[]): boolean
   }
   
   // Analizar muestra de datos para detectar patrones de documentos
-  const sampleSize = Math.min(10, sampleData.length);
+  const sampleSize = Math.min(20, data.length);
   let numericCount = 0;
+  let totalValidEntries = 0;
   
   for (let i = 0; i < sampleSize; i++) {
-    const value = String(sampleData[i][columnName] || "").trim();
+    const row = data[i];
+    if (!row || !row[columnName]) continue;
     
-    // Si es principalmente numérico y tiene 8-11 dígitos, probablemente es un documento
-    if (/^\d{8,11}$/.test(value)) {
-      numericCount++;
+    const value = String(row[columnName]).trim();
+    if (value) {
+      totalValidEntries++;
+      
+      // Detectar patrones de documentos argentinos
+      // CUILs: 11 dígitos, DNIs: 7-8 dígitos
+      if (/^\d{7,11}$/.test(value)) {
+        numericCount++;
+      }
     }
   }
   
-  // Si más del 70% son números de 8-11 dígitos, probablemente es una columna de documentos
-  return numericCount / sampleSize > 0.7;
+  if (totalValidEntries === 0) return false;
+  
+  // Si más del 80% son números de 7-11 dígitos, probablemente es una columna de documentos
+  return (numericCount / totalValidEntries) > 0.8;
+}
+
+// Función para verificar si una columna contiene dominios típicos de email
+function checkForEmailDomains(data: any[], columnName: string): boolean {
+  if (!data || data.length === 0) return false;
+  
+  const sampleSize = Math.min(30, data.length);
+  const commonEmailDomains = [
+    'gmail.com', 'yahoo.com', 'hotmail.com', 'outlook.com', 'live.com',
+    'gob.ar', 'gmail.es', 'yahoo.es', 'hotmail.es', 'buenosaires.gob.ar',
+    'gov.ar', 'edu.ar', 'arnet.com.ar', 'speedy.com.ar', 'fibertel.com.ar'
+  ];
+  
+  let domainCount = 0;
+  let totalValidEntries = 0;
+  
+  for (let i = 0; i < sampleSize; i++) {
+    const row = data[i];
+    if (!row || !row[columnName]) continue;
+    
+    const value = String(row[columnName]).trim();
+    if (value && value.includes('@')) {
+      totalValidEntries++;
+      const domain = value.split('@')[1]?.toLowerCase();
+      if (domain && commonEmailDomains.some(d => domain.includes(d))) {
+        domainCount++;
+      }
+    }
+  }
+  
+  if (totalValidEntries === 0) return false;
+  
+  // Si más del 30% de los valores con @ tienen dominios conocidos, probablemente es emails
+  return (domainCount / totalValidEntries) > 0.3;
 }
 
 // Función para analizar una columna y calcular qué tan probable es que contenga emails
@@ -186,7 +230,7 @@ function findEmailColumnName(data: any[]): string {
   }
   
   // Segundo: analizar todas las columnas para encontrar la que más emails válidos tenga
-  let bestColumn = headers[0] || "email";
+  let bestColumn = "";
   let bestScore = 0;
   
   for (const header of headers) {
@@ -197,12 +241,34 @@ function findEmailColumnName(data: any[]): string {
     }
   }
   
-  // Solo usar la columna si tiene al menos un 10% de emails válidos
-  if (bestScore >= 0.1) {
+  // Solo usar la columna si tiene al menos un 20% de emails válidos
+  // Esto evita seleccionar columnas de documentos por error
+  if (bestScore >= 0.2 && bestColumn) {
     return bestColumn;
   }
   
-  // Como último recurso, usar la primera columna
+  // Si no encontramos una columna con suficientes emails válidos,
+  // buscar específicamente columnas que contengan dominios típicos de email
+  for (const header of headers) {
+    const columnContainsEmailDomains = checkForEmailDomains(data, header);
+    if (columnContainsEmailDomains) {
+      return header;
+    }
+  }
+  
+  // Como último recurso, usar la primera columna solo si no parece ser de documentos
+  const firstHeader = headers[0];
+  if (firstHeader && !looksLikeDocumentColumn(firstHeader, data)) {
+    return firstHeader;
+  }
+  
+  // Si todo falla, buscar cualquier columna que no sea de documentos
+  for (const header of headers) {
+    if (!looksLikeDocumentColumn(header, data)) {
+      return header;
+    }
+  }
+  
   return headers[0] || "email";
 }
 
