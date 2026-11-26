@@ -289,8 +289,26 @@ export function extractEmailColumn(data: any[]): string[] {
   const firstRow = data[0];
   const headers = Object.keys(firstRow);
 
+  // FIX CRÍTICO: Priorizar específicamente MAIL y MAIL LABORAL
+  if (headers.includes("MAIL")) {
+    return data.map((row) => String(row["MAIL"] || "")).filter((e) => e.trim() !== "");
+  }
+  
+  if (headers.includes("MAIL LABORAL")) {
+    return data.map((row) => String(row["MAIL LABORAL"] || "")).filter((e) => e.trim() !== "");
+  }
+
+  // Buscar cualquier columna con "mail" (case insensitive)
+  const mailColumns = headers.filter(header => 
+    header && typeof header === "string" && header.toLowerCase().includes('mail')
+  );
+  
+  if (mailColumns.length > 0) {
+    return data.map((row) => String(row[mailColumns[0]] || "")).filter((e) => e.trim() !== "");
+  }
+
   // Buscar columnas con nombres típicos de email
-  const emailHeaders = ["email", "mail", "correo", "e-mail", "correo electronico", "correo electrónico"];
+  const emailHeaders = ["email", "correo", "e-mail", "correo electronico", "correo electrónico"];
   
   const emailColumn = headers.find((header) =>
     emailHeaders.some((eh) => header.toLowerCase().includes(eh))
@@ -300,9 +318,14 @@ export function extractEmailColumn(data: any[]): string[] {
     return data.map((row) => String(row[emailColumn] || "")).filter((e) => e.trim() !== "");
   }
 
+  // NUNCA usar CUIL
+  const nonCuilHeaders = headers.filter(header => 
+    header && typeof header === "string" && !header.toLowerCase().includes('cuil')
+  );
+
   // Si no encontramos una columna con nombre de email,
-  // intentar usar la primera columna
-  const firstHeader = headers[0];
+  // usar la primera columna que NO sea CUIL
+  const firstHeader = nonCuilHeaders.length > 0 ? nonCuilHeaders[0] : headers[0];
   if (firstHeader) {
     return data.map((row) => String(row[firstHeader] || "")).filter((e) => e.trim() !== "");
   }

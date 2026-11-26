@@ -13,12 +13,19 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { processFileInFrontend } from "@/lib/file-processor";
+import { normalizeEmail } from "@/lib/email-validator";
 
 interface ValidationResult {
   valid: Array<{ email: string }>;
   invalid: Array<{ email: string; motivo: string }>;
   totalProcessed: number;
   duplicatesRemoved: number;
+  debugInfo?: {
+    invalidationReasons: Array<[string, number]>;
+    sampleInvalidEmails: Array<{ email: string; motivo: string }>;
+    totalOriginalEmails: number;
+    normalizedCount: number;
+  };
 }
 
 export default function HomePage() {
@@ -35,6 +42,7 @@ export default function HomePage() {
   const [emailColumnName, setEmailColumnName] = useState<string>("email");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [debugInfo, setDebugInfo] = useState<any>(null);
 
   // Verificar autenticación al cargar
   useEffect(() => {
@@ -42,6 +50,9 @@ export default function HomePage() {
     if (auth === "true") {
       setIsAuthenticated(true);
     }
+    
+    // Único log visible en consola
+    console.log("Creado por el equipo de datos de la GO de Observatorio y Datos");
   }, []);
 
   const handleLogin = (username: string, password: string) => {
@@ -53,6 +64,7 @@ export default function HomePage() {
     setFile(selectedFile);
     setResult(null);
     setError(null);
+    setDebugInfo(null);
   };
 
   const handleProcess = async () => {
@@ -62,21 +74,72 @@ export default function HomePage() {
     setError(null);
 
     try {
-      // Procesar archivo en el frontend para evitar límites de Netlify
-      console.log("Procesando archivo en el frontend...");
       const processingResult = await processFileInFrontend(file);
       
-      console.log(`Archivo procesado: ${processingResult.processedRows} emails de ${processingResult.totalRows} filas`);
+      // MOSTRAR INFORMACIÓN DE DEBUG INMEDIATAMENTE
+      const preDebugInfo = {
+        emailsReceived: processingResult.processedRows,
+        emailColumnUsed: processingResult.emailColumnName,
+        totalRows: processingResult.totalRows,
+        sampleEmails: processingResult.emails.slice(0, 5),
+        allHeaders: processingResult.originalData.length > 0 ? Object.keys(processingResult.originalData[0]) : []
+      };
+      setDebugInfo(preDebugInfo);
       
-      // Enviar solo los emails extraídos al servidor
-      const response = await fetch("/api/validate-data", {
+      // Verificar si aún usa CUIL (debería ser imposible ahora)
+      if (processingResult.emailColumnName === "CUIL" || processingResult.emailColumnName.toLowerCase().includes("cuil")) {
+        setError(`Error: Se detectó uso de columna CUIL. Esto no debería suceder.`);
+      }
+      
+      // Verificar si se están extrayendo CUILs - CONDICIÓN MÁS SENSIBLE
+      const sampleEmails = processingResult.emails.slice(0, 20);
+      const emailsWithAt = sampleEmails.filter(email => email.includes('@'));
+      const cuilsLike = sampleEmails.filter(email => /^\d{11}$/.test(email) || /^\d{10}$/.test(email) || /^\d{9}$/.test(email));
+      
+      // Si hay más CUILs que emails reales, es un problema
+      if (emailsWithAt.length < cuilsLike.length && cuilsLike.length > 3) {
+        const errorMsg = `🚨 PROBLEMA CRÍTICO DETECTADO: Se están extrayendo CUILs en lugar de emails!\n\n` +
+          `📊 Análisis de los primeros 10 elementos:\n` +
+          `- Con '@': ${emailsWithAt.length}\n` +
+          `- Parecen CUILs: ${cuilsLike.length}\n\n` +
+          `🔍 Ejemplos extraídos: ${sampleEmails.slice(0, 3).join(', ')}\n\n` +
+          `📋 Columna utilizada: "${processingResult.emailColumnName}"\n\n` +
+          `🔧 SOLUCIÓN: El sistema debería usar una columna con emails reales (MAIL, MAIL LABORAL) y no CUIL.`;
+        setError(errorMsg);
+        setLoading(false);
+        return;
+      }
+      
+      if (processingResult.processedRows === 0) {
+        setError(`No se encontraron emails en el archivo. Columna detectada: "${processingResult.emailColumnName}". Ver información de debug arriba.`);
+        setLoading(false);
+        return;
+      }
+      
+      // Enviar solo los emails extraídos al servidor con información de debug
+      const debugInfo = {
+        fileName: file.name,
+        fileSize: file.size,
+        totalRows: processingResult.totalRows,
+        emailColumnName: processingResult.emailColumnName,
+        timestamp: new Date().toISOString()
+      };
+      
+      // Forzar que no use cache agregando timestamp único
+      const timestamp = Date.now();
+      
+      const response = await fetch(`/api/validate-data?t=${timestamp}`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
+          "Cache-Control": "no-cache",
+          "Pragma": "no-cache"
         },
         body: JSON.stringify({
           emails: processingResult.emails,
-          params: params
+          params: params,
+          debugInfo: debugInfo,
+          timestamp: timestamp
         }),
       });
 
@@ -103,10 +166,22 @@ export default function HomePage() {
         throw new Error(errorMsg);
       }
 
-          const data: ValidationResult = await response.json();
-          setResult(data);
-          setOriginalData(processingResult.originalData);
-          setEmailColumnName(processingResult.emailColumnName);
+      const data: ValidationResult = await response.json();
+      setResult(data);
+      setOriginalData(processingResult.originalData);
+      setEmailColumnName(processingResult.emailColumnName);
+      
+      // Capturar información de debug para mostrar en la UI
+      const uiDebugInfo = {
+        emailsReceived: data.totalProcessed,
+        validCount: data.valid.length,
+        invalidCount: data.invalid.length,
+        emailColumnUsed: processingResult.emailColumnName,
+        totalRows: processingResult.totalRows,
+        sampleEmails: processingResult.emails.slice(0, 3),
+        validationParams: params
+      };
+      setDebugInfo(uiDebugInfo);
     } catch (err: any) {
       setError(err.message || "Error desconocido");
     } finally {
@@ -118,27 +193,77 @@ export default function HomePage() {
     if (!result) return;
 
     try {
-      console.log("Exportando archivos divididos en lotes de 20,000...");
       
       const CHUNK_SIZE = 20000;
       let dataToSplit: any[] = [];
       let baseFilename = "";
 
-      if (type === "valid") {
-        dataToSplit = result.valid.map(item => ({ 
-          email: item.email,
-          estado: "Válido",
-          fecha_validacion: new Date().toLocaleDateString("es-AR")
-        }));
-        baseFilename = "emails_validos";
+      // Si tenemos datos originales, incluir todas las columnas
+      if (originalData.length > 0) {
+        // Crear un mapa de emails válidos e inválidos (normalizados) para marcar los datos originales
+        const validEmails = new Set(result.valid.map(item => item.email));
+        const invalidEmails = new Map(result.invalid.map(item => [item.email, item.motivo]));
+        
+        // Usar un Set para trackear emails ya exportados (evitar duplicados)
+        const exportedEmails = new Set<string>();
+
+        if (type === "valid") {
+          dataToSplit = originalData.filter(row => {
+            const email = row[emailColumnName];
+            if (!email) return false;
+            // Normalizar el email de la fila original para hacer el match
+            const normalizedEmail = normalizeEmail(String(email));
+            if (validEmails.has(normalizedEmail) && !exportedEmails.has(normalizedEmail)) {
+              exportedEmails.add(normalizedEmail);
+              return true;
+            }
+            return false;
+          }).map(row => ({
+            ...row,
+            estado_validacion: "Válido",
+            fecha_validacion: new Date().toLocaleDateString("es-AR")
+          }));
+          baseFilename = "emails_validos";
+        } else {
+          dataToSplit = originalData.filter(row => {
+            const email = row[emailColumnName];
+            if (!email) return false;
+            // Normalizar el email de la fila original para hacer el match
+            const normalizedEmail = normalizeEmail(String(email));
+            if (invalidEmails.has(normalizedEmail) && !exportedEmails.has(normalizedEmail)) {
+              exportedEmails.add(normalizedEmail);
+              return true;
+            }
+            return false;
+          }).map(row => {
+            const normalizedEmail = normalizeEmail(String(row[emailColumnName]));
+            return {
+              ...row,
+              motivo_invalidez: invalidEmails.get(normalizedEmail),
+              estado_validacion: "Inválido",
+              fecha_validacion: new Date().toLocaleDateString("es-AR")
+            };
+          });
+          baseFilename = "emails_invalidos";
+        }
       } else {
-        dataToSplit = result.invalid.map(item => ({ 
-          email: item.email, 
-          motivo: item.motivo,
-          estado: "Inválido",
-          fecha_validacion: new Date().toLocaleDateString("es-AR")
-        }));
-        baseFilename = "emails_invalidos";
+        // Fallback: si no hay datos originales, usar solo los emails (comportamiento anterior)
+        if (type === "valid") {
+          dataToSplit = result.valid.map(item => ({ 
+            email: item.email,
+            estado: "Válido",
+            fecha_validacion: new Date().toLocaleDateString("es-AR")
+          }));
+          baseFilename = "emails_validos";
+        } else {
+          dataToSplit = result.invalid.map(item => ({ 
+            email: item.email, 
+            motivo: item.motivo,
+            estado: "Inválido",
+            fecha_validacion: new Date().toLocaleDateString("es-AR")
+          }));
+          baseFilename = "emails_invalidos";
+        }
       }
 
       const totalChunks = Math.ceil(dataToSplit.length / CHUNK_SIZE);
@@ -172,7 +297,6 @@ export default function HomePage() {
     if (!result || !originalData.length) return;
 
     try {
-      console.log("Exportando con columnas originales...");
       
       // Crear un mapa de emails válidos e inválidos para marcar los datos originales
       const validEmails = new Set(result.valid.map(item => item.email));
@@ -255,7 +379,6 @@ export default function HomePage() {
 
     try {
       // Exportar en el frontend para evitar límites de Netlify
-      console.log("Exportando en el frontend...");
       
       let dataToExport: any[] = [];
       let filename = "";
@@ -375,10 +498,17 @@ export default function HomePage() {
           </div>
 
           {error && (
-            <Card className="border-destructive">
-              <CardContent className="flex items-center gap-3 p-4">
-                <XCircle className="h-5 w-5 text-destructive" />
-                <p className="text-sm text-destructive">{error}</p>
+            <Card className="border-red-500 bg-red-50">
+              <CardContent className="p-6">
+                <div className="flex items-start gap-3">
+                  <XCircle className="h-6 w-6 text-red-600 flex-shrink-0 mt-1" />
+                  <div className="flex-1">
+                    <h3 className="font-semibold text-red-800 mb-2">🚨 Error de Procesamiento</h3>
+                    <pre className="text-sm text-red-700 whitespace-pre-wrap font-mono bg-red-100 p-3 rounded border max-h-96 overflow-auto">
+                      {error}
+                    </pre>
+                  </div>
+                </div>
               </CardContent>
             </Card>
           )}
@@ -460,6 +590,103 @@ export default function HomePage() {
                 </CardContent>
               </Card>
 
+              {/* Información de debug - OCULTA PARA EL USUARIO FINAL */}
+              {false && debugInfo && (
+                <Card className="border-blue-200 bg-blue-50">
+                  <CardHeader>
+                    <CardTitle className="text-blue-800">🔍 Información de Debug</CardTitle>
+                    <CardDescription className="text-blue-700">
+                      Información técnica del procesamiento para diagnóstico
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    <div className="grid grid-cols-2 gap-4 text-sm">
+                      <div>
+                        <strong className="text-blue-800">Columna utilizada:</strong>
+                        <span className="ml-2 font-mono text-blue-700">&quot;{debugInfo.emailColumnUsed}&quot;</span>
+                      </div>
+                      <div>
+                        <strong className="text-blue-800">Total filas archivo:</strong>
+                        <span className="ml-2 text-blue-700">{debugInfo.totalRows}</span>
+                      </div>
+                      <div>
+                        <strong className="text-blue-800">Emails extraídos:</strong>
+                        <span className="ml-2 text-blue-700">{debugInfo.emailsReceived}</span>
+                      </div>
+                      <div>
+                        <strong className="text-blue-800">Emails válidos:</strong>
+                        <span className="ml-2 text-blue-700">{debugInfo.validCount || 'N/A'}</span>
+                      </div>
+                    </div>
+                    
+                    {debugInfo.allHeaders && debugInfo.allHeaders.length > 0 && (
+                      <div>
+                        <strong className="text-blue-800">Columnas disponibles en el archivo:</strong>
+                        <div className="mt-1 text-xs text-blue-600 bg-blue-100 p-2 rounded">
+                          {debugInfo.allHeaders.join(', ')}
+                        </div>
+                      </div>
+                    )}
+                    
+                    <div>
+                      <strong className="text-blue-800">Primeros {debugInfo.sampleEmails?.length || 3} elementos extraídos:</strong>
+                      <div className="mt-1 space-y-1">
+                        {(debugInfo.sampleEmails || []).map((email: string, index: number) => (
+                          <div key={index} className="font-mono text-xs text-blue-700 bg-blue-100 p-1 rounded">
+                            {email}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
+
+              {/* Mostrar información de debug si hay problemas */}
+              {result.debugInfo && result.valid.length === 0 && result.invalid.length > 0 && (
+                <Card className="border-orange-200 bg-orange-50">
+                  <CardHeader>
+                    <CardTitle className="text-orange-800">🔍 Información de Debug</CardTitle>
+                    <CardDescription className="text-orange-700">
+                      Todos los emails fueron marcados como inválidos. Aquí tienes los motivos más comunes:
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="space-y-4">
+                    <div>
+                      <h4 className="font-semibold text-orange-800 mb-2">Motivos de invalidación (Top 5):</h4>
+                      <div className="space-y-1">
+                        {result.debugInfo.invalidationReasons.slice(0, 5).map(([reason, count]: [string, number], index: number) => (
+                          <div key={index} className="flex justify-between text-sm">
+                            <span className="text-orange-700">{reason}</span>
+                            <span className="font-mono text-orange-800">{count} emails</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                    
+                    {result.debugInfo.sampleInvalidEmails.length > 0 && (
+                      <div>
+                        <h4 className="font-semibold text-orange-800 mb-2">Ejemplos de emails inválidos:</h4>
+                        <div className="space-y-1">
+                          {result.debugInfo.sampleInvalidEmails.map((item: { email: string; motivo: string }, index: number) => (
+                            <div key={index} className="text-sm">
+                              <span className="font-mono text-orange-700">{item.email}</span>
+                              <span className="text-orange-600 ml-2">- {item.motivo}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+                    
+                    <div className="text-xs text-orange-600 bg-orange-100 p-2 rounded">
+                      <strong>Información técnica:</strong> Se procesaron {result.debugInfo.totalOriginalEmails} emails originales, 
+                      {result.debugInfo.normalizedCount} después de normalización, 
+                      y {result.totalProcessed} únicos después de deduplicación.
+                    </div>
+                  </CardContent>
+                </Card>
+              )}
+
               <Card>
                 <CardContent className="pt-6">
                   <Tabs defaultValue="valid">
@@ -500,6 +727,7 @@ export default function HomePage() {
                     setResult(null);
                     setFile(null);
                     setError(null);
+                    setDebugInfo(null);
                   }}
                 >
                   Validar otra lista

@@ -41,39 +41,90 @@ export async function processFileInFrontend(file: File): Promise<FileProcessingR
         }
 
         // Extraer emails y encontrar la columna de email
-        console.log("Iniciando detección de columna de email...");
-        console.log("Headers encontrados:", Object.keys(rawData[0] || {}));
+        // FIX CRÍTICO: Detectar TODAS las columnas presentes en el archivo, no solo la primera fila
+        const allHeaders = new Set<string>();
+        for (let i = 0; i < Math.min(100, rawData.length); i++) {
+          Object.keys(rawData[i] || {}).forEach(key => allHeaders.add(key));
+        }
+        const headers = Array.from(allHeaders);
         
-        const emailColumnName = findEmailColumnName(rawData);
-        console.log(`Columna de email seleccionada: "${emailColumnName}"`);
+        // LÓGICA INTELIGENTE: Detecta columnas de email pero BLOQUEA explícitamente CUIL
+        const emailColumnName = findEmailColumnName(rawData, headers);
         
-        // Verificar qué está pasando con la extracción
-        const headers = Object.keys(rawData[0] || {});
-        console.log("Todas las columnas disponibles:", headers);
-        
-        // Debug: mostrar contenido de cada columna
-        for (let i = 0; i < Math.min(3, rawData.length); i++) {
-          console.log(`Fila ${i + 1}:`, rawData[i]);
+        // VERIFICACIÓN CRÍTICA: Rechazar si detectó CUIL como columna de email
+        if (emailColumnName === "CUIL" || emailColumnName.toLowerCase().includes("cuil")) {
+          const availableColumns = headers.join(', ');
+          const emailColumns = headers.filter(h => 
+            h.toLowerCase().includes('mail') || 
+            h.toLowerCase().includes('email') || 
+            h.toLowerCase().includes('correo')
+          );
+          
+          let errorMessage = `🚨 PROBLEMA DETECTADO: Se está seleccionando la columna CUIL como columna de emails.\n\n`;
+          errorMessage += `📋 Columnas disponibles: ${availableColumns}\n\n`;
+          errorMessage += `✅ Columnas de email encontradas: ${emailColumns.length > 0 ? emailColumns.join(', ') : 'Ninguna detectada correctamente'}\n\n`;
+          errorMessage += `🔧 SOLUCIÓN: El sistema debería usar una de las columnas de email disponibles, no CUIL.`;
+          
+          reject(new Error(errorMessage));
+          return;
         }
         
-        const emails = extractEmailColumn(rawData);
-        console.log(`Emails extraídos: ${emails.length}`);
+        // Extraer emails usando la columna detectada inteligentemente
+        const emails = rawData.map((row: any) => String(row[emailColumnName] || "")).filter((e) => e.trim() !== "");
+        
         if (emails.length > 0) {
-          console.log("Primeros 3 emails:", emails.slice(0, 3));
+          // Verificar si los emails extraídos parecen ser realmente emails o CUILs
+          const sampleEmails = emails.slice(0, 10);
+          const emailsWithAt = sampleEmails.filter(email => email.includes('@'));
+          const cuilsLike = sampleEmails.filter(email => /^\d{11}$/.test(email) || /^\d{10}$/.test(email) || /^\d{9}$/.test(email));
+          
+          if (emailsWithAt.length === 0 && cuilsLike.length > 0) {
+            
+            // Construir mensaje de error detallado
+            let errorMessage = `🚨 PROBLEMA CRÍTICO: Se están extrayendo CUILs en lugar de emails!\n\n`;
+            errorMessage += `📊 Análisis de los primeros 10 elementos:\n`;
+            errorMessage += `- Con '@': ${emailsWithAt.length}\n`;
+            errorMessage += `- Parecen CUILs: ${cuilsLike.length}\n\n`;
+            errorMessage += `🔍 Ejemplos extraídos (primeros 3): ${emails.slice(0, 3).join(', ')}\n\n`;
+            
+            // Analizar columnas disponibles
+            errorMessage += `📋 Análisis de columnas:\n`;
+            for (const header of headers) {
+              const sampleValues = rawData.slice(0, 5).map((row: any) => String(row[header] || "")).filter(v => v.trim() !== "");
+              const hasAt = sampleValues.filter(v => v.includes('@')).length;
+              const hasNumbers = sampleValues.filter(v => /^\d{7,11}$/.test(v)).length;
+              errorMessage += `"${header}": ${hasAt} con '@', ${hasNumbers} numéricos\n`;
+            }
+            
+            errorMessage += `\n🔧 SOLUCIÓN: Verificar que se esté seleccionando una columna con emails (MAIL, MAIL LABORAL) y no CUIL.`;
+            
+            reject(new Error(errorMessage));
+          }
         } else {
-          console.log("ERROR: No se extrajeron emails. Verificando detección...");
+          // Verificar columnas disponibles
+          
           // Forzar uso de columna "MAIL" si existe
           if (headers.includes("MAIL")) {
-            console.log("Forzando uso de columna MAIL...");
-            const forcedEmails = rawData.map(row => String(row["MAIL"] || "")).filter(e => e.trim() !== "");
-            console.log(`Emails forzados desde MAIL: ${forcedEmails.length}`);
-            console.log("Primeros 3 emails forzados:", forcedEmails.slice(0, 3));
+            const forcedEmails = rawData.map((row: any) => String(row["MAIL"] || "")).filter(e => e.trim() !== "");
             resolve({
               emails: forcedEmails,
               totalRows: rawData.length,
               processedRows: forcedEmails.length,
               originalData: rawData,
               emailColumnName: "MAIL"
+            });
+            return;
+          }
+          
+          // Intentar con "MAIL LABORAL"
+          if (headers.includes("MAIL LABORAL")) {
+            const forcedEmails = rawData.map((row: any) => String(row["MAIL LABORAL"] || "")).filter(e => e.trim() !== "");
+            resolve({
+              emails: forcedEmails,
+              totalRows: rawData.length,
+              processedRows: forcedEmails.length,
+              originalData: rawData,
+              emailColumnName: "MAIL LABORAL"
             });
             return;
           }
@@ -138,10 +189,9 @@ function looksLikeEmail(text: string): boolean {
 function looksLikeDocumentColumn(columnName: string, data: any[]): boolean {
   const columnLower = columnName.toLowerCase();
   
-  // Verificar nombre de columna
+  // Verificar nombre de columna - priorizar detección por nombre
   const documentKeywords = ["cuil", "dni", "cuit", "cedula", "cedula de identidad", "documento", "id", "legajo"];
   if (documentKeywords.some(keyword => columnLower.includes(keyword))) {
-    console.log(`Columna "${columnName}" detectada como documento por nombre (keyword: ${columnLower})`);
     return true;
   }
   
@@ -169,7 +219,11 @@ function looksLikeDocumentColumn(columnName: string, data: any[]): boolean {
   if (totalValidEntries === 0) return false;
   
   // Si más del 80% son números de 7-11 dígitos, probablemente es una columna de documentos
-  return (numericCount / totalValidEntries) > 0.8;
+  const isDocumentColumn = (numericCount / totalValidEntries) > 0.8;
+  
+  // Columna detectada como documento por contenido
+  
+  return isDocumentColumn;
 }
 
 // Función para verificar si una columna contiene dominios típicos de email
@@ -239,135 +293,66 @@ function analyzeColumnForEmails(data: any[], columnName: string): number {
 }
 
 // Función para encontrar el nombre de la columna de email
-function findEmailColumnName(data: any[]): string {
+function findEmailColumnName(data: any[], allHeaders?: string[]): string {
   if (!data || data.length === 0) return "email";
   
-  const firstRow = data[0];
-  const headers = Object.keys(firstRow);
+  // Usar las headers pasadas por parámetro o detectarlas de la primera fila
+  const headers = allHeaders || Object.keys(data[0] || {});
   
-  console.log("=== findEmailColumnName DEBUG ===");
-  console.log("Headers disponibles:", headers);
+  // LÓGICA INTELIGENTE: Priorizar columnas de email específicas conocidas
   
-  // FIX DIRECTO: Si existe "MAIL", usarlo directamente y excluir "CUIL"
-  if (headers.includes("MAIL") && !headers.includes("CUIL")) {
-    console.log("FIX DIRECTO: Usando columna MAIL");
+  // 1. Priorizar "MAIL" (columna personal común)
+  if (headers.includes("MAIL") && !headers.includes("MAIL LABORAL")) {
     return "MAIL";
   }
   
-  // FIX DIRECTO: Si existe "CUIL", excluirlo explícitamente
-  const nonCuiHeaders = headers.filter(header => header !== "CUIL" && !header.toLowerCase().includes("cuil"));
-  console.log("Headers sin CUIL:", nonCuiHeaders);
+  // 2. Priorizar "MAIL LABORAL" (columna laboral común)
+  if (headers.includes("MAIL LABORAL")) {
+    return "MAIL LABORAL";
+  }
   
-  // Primero: buscar columnas con nombres típicos de email
-  const emailKeywords = [
-    "email", "mail", "e-mail", "correo", "correo electronico", "correo electrónico",
-    "e_mail", "email_address", "direccion de correo", "dirección de correo",
-    "contacto", "contact", "administrador", "usuario", "user"
-  ];
+  // 3. Si ambas existen, preferir "MAIL LABORAL" por ser más específico
+  if (headers.includes("MAIL") && headers.includes("MAIL LABORAL")) {
+    return "MAIL LABORAL";
+  }
   
-  // Priorizar columnas que claramente contengan "mail" en el nombre (excluyendo CUIL)
-  const mailColumns = nonCuiHeaders.filter(header => {
+  // 4. Buscar cualquier columna que contenga "mail"
+  const mailColumns = headers.filter(header => {
     if (!header || typeof header !== "string") return false;
     const headerLower = header.toLowerCase();
     return headerLower.includes("mail");
   });
   
-  // FIX DIRECTO: Si hay una columna "MAIL", usarla directamente
-  if (nonCuiHeaders.includes("MAIL")) {
-    console.log("FIX DIRECTO: Seleccionando columna MAIL");
-    return "MAIL";
-  }
-  
-  // Si hay columnas con "mail" en el nombre, preferirlas directamente
   if (mailColumns.length > 0) {
-    console.log("Encontradas columnas con 'mail':", mailColumns);
-    
-    // Priorizar "MAIL" sobre "MAIL LABORAL" según tu Excel
-    for (const header of mailColumns) {
-      if (header && typeof header === "string") {
-        const headerLower = header.toLowerCase();
-        
-        // Verificar que no sea una columna de documentos obvia
-        if (!looksLikeDocumentColumn(header, data)) {
-          console.log(`Probando columna "${header}"...`);
-          
-          // Para columnas con "mail", dar prioridad alta
-          const emailProbability = analyzeColumnForEmails(data, header);
-          console.log(`Columna "${header}": probabilidad de emails = ${(emailProbability * 100).toFixed(1)}%`);
-          
-          // Si tiene algún email válido o es una columna mail, usarla
-          if (emailProbability > 0 || headerLower === "mail") {
-            console.log(`Seleccionando columna "${header}" por nombre de email`);
-            return header;
-          }
-        } else {
-          console.log(`Columna "${header}" descartada por ser documento`);
-        }
-      }
-    }
+    return mailColumns[0];
   }
   
-  // Si no hay columnas "mail" o fallaron, buscar por keywords
+  // Si no hay columnas con "mail", buscar otras columnas de email
+  const emailKeywords = [
+    "email", "e-mail", "correo", "correo electronico", "correo electrónico",
+    "e_mail", "email_address", "direccion de correo", "dirección de correo",
+    "contacto", "contact", "administrador", "usuario", "user"
+  ];
+  
   for (const header of headers) {
     if (header && typeof header === "string") {
       const headerLower = header.toLowerCase();
       if (emailKeywords.some(keyword => headerLower.includes(keyword))) {
-        if (!looksLikeDocumentColumn(header, data)) {
-          const emailProbability = analyzeColumnForEmails(data, header);
-          console.log(`Columna "${header}": probabilidad de emails = ${(emailProbability * 100).toFixed(1)}%`);
-          
-          if (emailProbability > 0.1) {
-            return header;
-          }
-        }
+        return header;
       }
     }
   }
   
-  // Segundo: analizar todas las columnas para encontrar la que más emails válidos tenga
-  let bestColumn = "";
-  let bestScore = 0;
+  // Excluir explícitamente columnas de documentos antes del fallback
+  const nonDocumentHeaders = headers.filter(header => {
+    return header && typeof header === "string" && !looksLikeDocumentColumn(header, data);
+  });
   
-  console.log("Analizando todas las columnas:");
-  for (const header of headers) {
-    const isDocumentColumn = looksLikeDocumentColumn(header, data);
-    const emailProbability = analyzeColumnForEmails(data, header);
-    console.log(`  - Columna "${header}": documentos=${isDocumentColumn}, emails=${(emailProbability * 100).toFixed(1)}%`);
-    
-    if (!isDocumentColumn && emailProbability > bestScore) {
-      bestScore = emailProbability;
-      bestColumn = header;
-    }
+  if (nonDocumentHeaders.length > 0) {
+    return nonDocumentHeaders[0];
   }
   
-  // Solo usar la columna si tiene al menos un 20% de emails válidos
-  // Esto evita seleccionar columnas de documentos por error
-  if (bestScore >= 0.2 && bestColumn) {
-    return bestColumn;
-  }
-  
-  // Si no encontramos una columna con suficientes emails válidos,
-  // buscar específicamente columnas que contengan dominios típicos de email
-  for (const header of headers) {
-    const columnContainsEmailDomains = checkForEmailDomains(data, header);
-    if (columnContainsEmailDomains) {
-      return header;
-    }
-  }
-  
-  // Como último recurso, usar la primera columna solo si no parece ser de documentos
-  const firstHeader = headers[0];
-  if (firstHeader && !looksLikeDocumentColumn(firstHeader, data)) {
-    return firstHeader;
-  }
-  
-  // Si todo falla, buscar cualquier columna que no sea de documentos
-  for (const header of headers) {
-    if (!looksLikeDocumentColumn(header, data)) {
-      return header;
-    }
-  }
-  
+  // Último recurso: primera columna disponible
   return headers[0] || "email";
 }
 
@@ -380,11 +365,31 @@ function extractEmailColumn(data: any[]): string[] {
   const firstRow = data[0];
   const headers = Object.keys(firstRow);
 
-  // Usar la misma lógica de detección inteligente
-  const emailColumnName = findEmailColumnName(data);
+  // FIX DIRECTO: Forzar uso de columnas de email específicas
+  let emailColumnName = null;
+  
+  // 1. Prioridad absoluta: columna "MAIL"
+  if (headers.includes("MAIL")) {
+    emailColumnName = "MAIL";
+  }
+  // 2. Segunda prioridad: columna "MAIL LABORAL"
+  else if (headers.includes("MAIL LABORAL")) {
+    emailColumnName = "MAIL LABORAL";
+  }
+  // 3. Buscar cualquier columna con "mail"
+  else {
+    const mailColumns = headers.filter(h => h.toLowerCase().includes('mail'));
+    if (mailColumns.length > 0) {
+      emailColumnName = mailColumns[0];
+    } else {
+      // Usar la lógica original como último recurso
+      emailColumnName = findEmailColumnName(data);
+    }
+  }
   
   if (emailColumnName) {
-    return data.map((row) => String(row[emailColumnName] || "")).filter((e) => e.trim() !== "");
+    const extracted = data.map((row) => String(row[emailColumnName] || "")).filter((e) => e.trim() !== "");
+    return extracted;
   }
 
   return [];

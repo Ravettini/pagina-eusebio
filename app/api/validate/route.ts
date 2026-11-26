@@ -30,21 +30,11 @@ interface ValidationResponse {
 }
 
 export async function POST(req: NextRequest) {
-  console.error("[VALIDATE] ===== INICIO DE VALIDACIÓN =====");
-  console.error("[VALIDATE] Timestamp:", new Date().toISOString());
-  console.error("[VALIDATE] Content-Type:", req.headers.get("content-type"));
-  console.error("[VALIDATE] Content-Length:", req.headers.get("content-length"));
-  
   try {
     const formData = await req.formData();
-    console.error("[VALIDATE] FormData recibido");
-    console.error("[VALIDATE] FormData keys:", Array.from(formData.keys()));
-    console.error("[VALIDATE] FormData entries:", Array.from(formData.entries()).map(([key, value]) => [key, value instanceof File ? `File: ${value.name} (${value.size} bytes)` : value]));
     
     const file = formData.get("file") as File;
     const paramsStr = formData.get("params") as string;
-    console.error("[VALIDATE] Archivo:", file?.name, "Tamaño:", file?.size, "Tipo:", file?.type);
-    console.error("[VALIDATE] Params string:", paramsStr);
 
     // Validar archivo
     if (!file) {
@@ -88,11 +78,8 @@ export async function POST(req: NextRequest) {
     const params: ValidationParams = paramsStr ? JSON.parse(paramsStr) : {};
 
     // Leer archivo
-    console.error("[VALIDATE] Leyendo archivo...");
     const buffer = await file.arrayBuffer();
-    console.error("[VALIDATE] Buffer creado, tamaño:", buffer.byteLength);
     const workbook = XLSX.read(buffer, { type: "array" });
-    console.error("[VALIDATE] Workbook leído, hojas:", workbook.SheetNames.length);
 
     // Obtener la primera hoja
     const firstSheetName = workbook.SheetNames[0];
@@ -124,15 +111,26 @@ export async function POST(req: NextRequest) {
     }
 
     // Normalizar emails
+    console.error("[VALIDATE] Normalizando emails...");
+    console.error("[VALIDATE] Primeros 5 emails antes de normalizar:", rawEmails.slice(0, 5));
     const normalizedEmails = rawEmails.map((email) => normalizeEmail(email)).filter((e) => e);
+    console.error("[VALIDATE] Emails normalizados:", normalizedEmails.length);
+    console.error("[VALIDATE] Primeros 5 emails después de normalizar:", normalizedEmails.slice(0, 5));
 
     // Deduplicar
+    console.error("[VALIDATE] Deduplicando emails...");
     const duplicatesRemoved = normalizedEmails.length - new Set(normalizedEmails).size;
     const uniqueEmails = deduplicateEmails(normalizedEmails);
+    console.error("[VALIDATE] Emails únicos:", uniqueEmails.length);
+    console.error("[VALIDATE] Duplicados eliminados:", duplicatesRemoved);
 
     // Validar emails
+    console.error("[VALIDATE] Iniciando validación de emails...");
     const validEmails: ValidEmail[] = [];
     const invalidEmails: InvalidEmail[] = [];
+    
+    // Estadísticas de motivos de invalidación
+    const invalidationReasons: { [key: string]: number } = {};
 
     for (const email of uniqueEmails) {
       const result = validateEmail(email, params);
@@ -140,9 +138,29 @@ export async function POST(req: NextRequest) {
       if (result.isValid) {
         validEmails.push({ email });
       } else {
-        invalidEmails.push({ email, motivo: result.reason || "Error desconocido" });
+        const reason = result.reason || "Error desconocido";
+        invalidEmails.push({ email, motivo: reason });
+        
+        // Contar motivos de invalidación
+        invalidationReasons[reason] = (invalidationReasons[reason] || 0) + 1;
       }
     }
+    
+    // Mostrar estadísticas de invalidación
+    console.error("[VALIDATE] Motivos de invalidación (top 10):");
+    const sortedReasons = Object.entries(invalidationReasons)
+      .sort(([,a], [,b]) => b - a)
+      .slice(0, 10);
+    
+    for (const [reason, count] of sortedReasons) {
+      console.error(`[VALIDATE]   ${reason}: ${count} emails`);
+    }
+    
+    // Mostrar algunos ejemplos de emails inválidos para debug
+    console.error("[VALIDATE] Primeros 5 emails inválidos como ejemplo:");
+    invalidEmails.slice(0, 5).forEach((item, index) => {
+      console.error(`[VALIDATE]   ${index + 1}. ${item.email} - Motivo: ${item.motivo}`);
+    });
 
     // Si está habilitado el chequeo MX, procesar
     // NOTA: Esta funcionalidad está deshabilitada en Netlify (no soporta dns/promises)
@@ -176,6 +194,17 @@ export async function POST(req: NextRequest) {
       }
     }
 
+    // Recalcular motivos de invalidación después de posibles cambios por MX
+    const finalInvalidationReasons: { [key: string]: number } = {};
+    for (const item of invalidEmails) {
+      const reason = item.motivo || "Error desconocido";
+      finalInvalidationReasons[reason] = (finalInvalidationReasons[reason] || 0) + 1;
+    }
+    
+    const finalSortedReasons = Object.entries(finalInvalidationReasons)
+      .sort(([,a], [,b]) => b - a)
+      .slice(0, 10);
+
     const response: ValidationResponse = {
       valid: validEmails,
       invalid: invalidEmails,
@@ -183,6 +212,16 @@ export async function POST(req: NextRequest) {
       duplicatesRemoved,
     };
 
+    // Logs detallados antes del resumen final
+    console.error("[VALIDATE] Motivos de invalidación encontrados:");
+    for (const [reason, count] of finalSortedReasons.slice(0, 5)) {
+      console.error(`[VALIDATE]   ${reason}: ${count} emails`);
+    }
+    console.error("[VALIDATE] Ejemplos de emails problemáticos:");
+    invalidEmails.slice(0, 3).forEach((item, index) => {
+      console.error(`[VALIDATE]   ${index + 1}. ${item.email} - ${item.motivo}`);
+    });
+    
     console.error("[VALIDATE] Validación completada. Válidos:", validEmails.length, "Inválidos:", invalidEmails.length);
     console.error("[VALIDATE] ===== FIN DE VALIDACIÓN EXITOSA =====");
     return NextResponse.json(response);
@@ -207,6 +246,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(errorDetails, { status: 500 });
   }
 }
+
 
 
 
